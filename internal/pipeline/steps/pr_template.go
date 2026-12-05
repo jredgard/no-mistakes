@@ -119,7 +119,7 @@ Final diff paths and statuses:
 	if needsPRIntentBrief(sctx) {
 		schema = templatePRContentBriefSchema
 	}
-	result, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{Prompt: prompt, CWD: sctx.WorkDir, JSONSchema: schema, OnChunk: sctx.LogChunk})
+	result, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{Purpose: "pr-draft", Prompt: prompt, CWD: sctx.WorkDir, JSONSchema: schema, OnChunk: sctx.LogChunk})
 	if err != nil {
 		return prContent{}, fmt.Errorf("draft pr.template narrative (template will not be replaced by a generic fallback): %w", err)
 	}
@@ -232,5 +232,5 @@ func (s *PRStep) publishKeptDraft(sctx *pipeline.StepContext, provider scm.Provi
 	}
 	narrative = neutralizeAttestationMarkers(resolvedProviderForBody(sctx), stripGeneratedSections(narrative))
 	evidence = appendIssuesSection(evidence, issuesSection(sctx, narrative))
-	return composeOwnedPRContent(prOwnedBody{before: narrative}, title, evidence, bodyLimit, sctx.WorkDir, nmWorktreesRoot())
+	return composeOwnedPRContent(prOwnedBody{before: narrative}, provider, title, evidence, bodyLimit, sctx.WorkDir, nmWorktreesRoot())
 }

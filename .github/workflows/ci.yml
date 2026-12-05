@@ -144,6 +144,10 @@ jobs:
 
       - name: Test on Unix
         if: runner.os != 'Windows'
+        env:
+          # Slow macOS runners can exhaust the default 10m package budget.
+          # Keep Go's stack dump ahead of the job cap.
+          GOFLAGS: -timeout=15m
         run: go test -race ./...
 
       # Git-heavy packages are the Windows wall floor. NM_CI_WINDOWS_GIT_EXCLUDE

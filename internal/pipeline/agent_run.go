@@ -95,7 +95,7 @@ func (sctx *StepContext) runAgent(parent context.Context, opts agent.RunOpts, se
 		cause = ErrAgentTimeout
 	}
 	if sctx != nil {
-		ag = sctx.Agent
+		ag = bindCallerRestrictions(sctx.Agent, sctx.Run)
 		// Repository commands launched by agent tools inherit the same step
 		// environment as configured shell commands. Invocation overrides win.
 		opts.Env = append(append([]string(nil), sctx.Env...), opts.Env...)

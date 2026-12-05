@@ -49,7 +49,7 @@ func runWorkItemTitle(sctx *pipeline.StepContext, title string) string {
 	return scm.WorkItemTitle(title, ids)
 }
 
-func legacyPipelineSummary(steps []*db.StepResult, rounds map[string][]*db.StepRound, headSHA string, policy pipelineAttestationPolicy) string {
+func legacyPipelineSummary(steps []*db.StepResult, rounds map[string][]*db.StepRound, headSHA string, policy pipelineAttestationPolicy, includeDecisions bool) string {
 	var lines []string
 	for _, step := range steps {
 		if step == nil {
@@ -65,12 +65,39 @@ func legacyPipelineSummary(steps []*db.StepResult, rounds map[string][]*db.StepR
 			}
 			line = marker + line[separator:]
 		}
+		if includeDecisions {
+			// The step's public decision can name the blocked action. It never
+			// needs the private caller-restrictions record.
+			if detail := legacyDecisionDetail(step.FindingsJSON); detail != "" {
+				line += " — " + detail
+			}
+		}
 		lines = append(lines, "- "+neutralizeAttestationMarkers(scm.ProviderGitHub, line))
 	}
 	if len(lines) == 0 {
 		return ""
 	}
 	return "## Pipeline\n\n" + noMistakesPRSignature + "\n\n" + buildPipelineAttestationWithPolicy(steps, rounds, headSHA, policy) + "\n\n" + strings.Join(lines, "\n")
+}
+
+func legacyDecisionDetail(raw *string) string {
+	if raw == nil {
+		return ""
+	}
+	findings, err := types.ParseFindingsJSON(*raw)
+	if err != nil {
+		return ""
+	}
+	var descriptions []string
+	for _, finding := range findings.Items {
+		if finding.Action == types.ActionAskUser {
+			if description := strings.Join(strings.Fields(finding.Description), " "); description != "" {
+				descriptions = append(descriptions, description)
+			}
+		}
+	}
+	detail, _ := truncateDecisionLine(strings.Join(descriptions, " · "))
+	return escapePRText(detail, prBodyHTML)
 }
 
 func compactIntentAtSentence(intent string, budget int, measure func(string) int) string {
@@ -190,8 +217,9 @@ func publishPRReferences(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, 
 		if !ok {
 			return fmt.Errorf("provider cannot publish the full intent comment")
 		}
-		comment := "## Full intent\n\n" + neutralizeAttestationMarkers(resolvedProviderForBody(sctx), publicPRIntent(sctx))
-		comment = redactPRContent(prContent{Body: comment}, sctx.WorkDir, nmWorktreesRoot()).Body
+		provider := resolvedProviderForBody(sctx)
+		comment := "## Full intent\n\n" + neutralizeAttestationMarkers(provider, publicPRIntent(sctx))
+		comment = redactPRContent(prContent{Body: comment}, provider, sctx.WorkDir, nmWorktreesRoot()).Body
 		if err := publisher.EnsurePRComment(sctx.Ctx, pr, comment); err != nil {
 			return fmt.Errorf("publish full intent comment: %w", err)
 		}

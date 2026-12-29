@@ -55,7 +55,7 @@ func TestCancelledPrePushCleanupPreservesHeadBeforeRemovingWorktree(t *testing.T
 				if got := gitOutput(t, wt, "rev-parse", "HEAD"); got != head {
 					t.Fatalf("retained HEAD = %s, want %s", got, head)
 				}
-				if removableOrphanWorktree(d, orphanWorktree{gateDir: gate, dir: wt, repoID: repo.ID, runID: run.ID}) {
+				if removableOrphanWorktree(d, &orphanWorktree{gateDir: gate, dir: wt, repoID: repo.ID, runID: run.ID}) {
 					t.Fatal("startup cleanup would delete retained head")
 				}
 			} else {

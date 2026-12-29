@@ -168,9 +168,9 @@ func TestMakeBuildPreservesQuotedHashInDotEnvUmamiWebsiteID(t *testing.T) {
 	}
 }
 
-// #1797 gave the Unix CI step a 15m package limit and left make test on Go's
-// 10m default, which internal/daemon outruns on a busy Mac.
-func TestMakeTestRunsTheUnixCICommand(t *testing.T) {
+// Keep make test on the standard 15m package budget used by Linux CI.
+// The longer macOS budget belongs to the hosted workflow.
+func TestMakeTestRunsTheLinuxCICommand(t *testing.T) {
 	skipMakeBuildTestsOnWindows(t)
 
 	makePath, err := exec.LookPath("make")
@@ -180,19 +180,19 @@ func TestMakeTestRunsTheUnixCICommand(t *testing.T) {
 
 	var ciCommands []string
 	for _, command := range workflowCommandsMatching(ciTestJob(t).Steps, func(step wfStep) bool {
-		return exactRunnerOSCondition(step.If, "!=", "Windows")
+		return exactRunnerOSCondition(step.If, "==", "Linux")
 	}) {
 		if command.name == "go" && len(command.args) > 0 && command.args[0] == "test" {
 			ciCommands = append(ciCommands, "go "+strings.Join(command.args, " "))
 		}
 	}
 	if len(ciCommands) != 1 {
-		t.Fatalf("Unix CI go test commands = %q, want exactly one", ciCommands)
+		t.Fatalf("Linux CI go test commands = %q, want exactly one", ciCommands)
 	}
 
 	output := runMakeDry(t, makePath, writeTestMakeWorkspace(t), "test", nil)
 	if !slices.Contains(strings.Split(output, "\n"), ciCommands[0]) {
-		t.Fatalf("make test should run the Unix CI command %q, got:\n%s", ciCommands[0], output)
+		t.Fatalf("make test should run the Linux CI command %q, got:\n%s", ciCommands[0], output)
 	}
 }
 

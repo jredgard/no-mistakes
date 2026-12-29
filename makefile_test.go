@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +168,34 @@ func TestMakeBuildPreservesQuotedHashInDotEnvUmamiWebsiteID(t *testing.T) {
 	}
 }
 
+// Keep make test on the standard 15m package budget used by Linux CI.
+// The longer macOS budget belongs to the hosted workflow.
+func TestMakeTestRunsTheLinuxCICommand(t *testing.T) {
+	skipMakeBuildTestsOnWindows(t)
+
+	makePath, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make not available")
+	}
+
+	var ciCommands []string
+	for _, command := range workflowCommandsMatching(ciTestJob(t).Steps, func(step wfStep) bool {
+		return exactRunnerOSCondition(step.If, "==", "Linux")
+	}) {
+		if command.name == "go" && len(command.args) > 0 && command.args[0] == "test" {
+			ciCommands = append(ciCommands, "go "+strings.Join(command.args, " "))
+		}
+	}
+	if len(ciCommands) != 1 {
+		t.Fatalf("Linux CI go test commands = %q, want exactly one", ciCommands)
+	}
+
+	output := runMakeDry(t, makePath, writeTestMakeWorkspace(t), "test", nil)
+	if !slices.Contains(strings.Split(output, "\n"), ciCommands[0]) {
+		t.Fatalf("make test should run the Linux CI command %q, got:\n%s", ciCommands[0], output)
+	}
+}
+
 func skipMakeBuildTestsOnWindows(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -190,11 +219,16 @@ func writeTestMakeWorkspace(t *testing.T) string {
 
 func runMakeDryBuild(t *testing.T, makePath, workDir string, extraEnv map[string]string) string {
 	t.Helper()
+	return runMakeDry(t, makePath, workDir, "build", extraEnv)
+}
+
+func runMakeDry(t *testing.T, makePath, workDir, target string, extraEnv map[string]string) string {
+	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, makePath, "-n", "build")
+	cmd := exec.CommandContext(ctx, makePath, "-n", target)
 	cmd.Dir = workDir
 	cmd.Env = filteredEnv(os.Environ(), "UMAMI_HOST", "UMAMI_WEBSITE_ID", "NO_MISTAKES_UMAMI_HOST", "NO_MISTAKES_UMAMI_WEBSITE_ID")
 	for key, value := range extraEnv {
@@ -202,7 +236,7 @@ func runMakeDryBuild(t *testing.T, makePath, workDir string, extraEnv map[string
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("make -n build failed: %v\n%s", err, out)
+		t.Fatalf("make -n %s failed: %v\n%s", target, err, out)
 	}
 	return string(out)
 }

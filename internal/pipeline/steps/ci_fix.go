@@ -81,12 +81,12 @@ func (s *CIStep) repairFromFindings(sctx *pipeline.StepContext, host scm.Host, p
 	}
 	var failingFindings Findings
 	for _, finding := range targets.Findings.Items {
-		if finding.Category == types.FindingCategoryCICheck {
+		if isFailingCheckFinding(finding) {
 			failingFindings.Items = append(failingFindings.Items, finding)
 		}
 	}
 	failingTargets := ciFixTargetsFromFindings(failingFindings)
-	if len(failingTargets.Checks) > 0 {
+	if len(failingTargets.Checks) > 0 && !sctx.RepairDecided {
 		expectedHeadSHA, err := stepGitHeadSHA(sctx)
 		if err != nil {
 			return nil, fmt.Errorf("resolve head before snapshotting selected CI checks: %w", err)
@@ -119,7 +119,7 @@ func (s *CIStep) repairFromFindings(sctx *pipeline.StepContext, host scm.Host, p
 			remaining := types.FindingsMetadata(targets.Findings)
 			remaining.Summary = ""
 			for _, finding := range targets.Findings.Items {
-				if finding.Category != types.FindingCategoryCICheck {
+				if !isFailingCheckFinding(finding) {
 					remaining.Items = append(remaining.Items, finding)
 				}
 			}
@@ -239,6 +239,10 @@ func (s *CIStep) repairFromFindings(sctx *pipeline.StepContext, host scm.Host, p
 		}
 	}
 	return nil, nil
+}
+
+func isFailingCheckFinding(finding Finding) bool {
+	return finding.Category == types.FindingCategoryCICheck || finding.Category == types.FindingCategoryCIReportOnly
 }
 
 // autoFixCI runs the agent to fix CI failures and/or merge conflicts, then
@@ -602,7 +606,7 @@ func ciSelectedFindingsPrompt(findings Findings) string {
 	}
 	var external []externalDescription
 	for _, item := range findings.Items {
-		if item.Category == types.FindingCategoryCIReviewBot {
+		if types.IsReviewBotCategory(item.Category) {
 			external = append(external, externalDescription{ID: item.ID, Description: item.Description})
 			item.Description = "See the separately framed untrusted review-bot description."
 		}

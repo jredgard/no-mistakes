@@ -29,17 +29,22 @@ func TestCIWorkflowRunsTestsOnAllSupportedDesktopPlatforms(t *testing.T) {
 
 func TestCIWorkflowUsesRaceTestsOnUnixRunners(t *testing.T) {
 	job := ciTestJob(t)
-	commands := workflowCommandsMatching(job.Steps, func(step wfStep) bool {
-		return exactRunnerOSCondition(step.If, "!=", "Windows")
-	})
-
-	var raceTests []workflowCommand
-	for _, command := range commands {
-		if command.name == "go" && slices.Equal(command.args, []string{"test", "-race", "./..."}) {
-			raceTests = append(raceTests, command)
+	for _, runner := range []struct{ os, timeout string }{
+		{"Linux", "15m"},
+		{"macOS", "25m"},
+	} {
+		commands := workflowCommandsMatching(job.Steps, func(step wfStep) bool {
+			return exactRunnerOSCondition(step.If, "==", runner.os)
+		})
+		want := []string{"test", "-race", "-timeout=" + runner.timeout, "./..."}
+		matches := 0
+		for _, command := range commands {
+			if command.name == "go" && slices.Equal(command.args, want) {
+				matches++
+			}
 		}
-	}
-	if len(raceTests) != 1 {
-		t.Fatalf("Unix-only go test -race ./... commands = %d, want 1; normalized commands: %#v", len(raceTests), commands)
+		if matches != 1 {
+			t.Errorf("%s must run go %v exactly once; normalized commands: %#v", runner.os, want, commands)
+		}
 	}
 }

@@ -106,8 +106,8 @@ type Run struct {
 	Integration *integration.Destination
 	// OmitIntent records the caller-side, tighten-only decision to keep the
 	// generated Intent section out of the PR body for this run. It is the
-	// OR of the per-run flag and the operator's global intent.publish_intent
-	// default, resolved once at run start. It can only reduce publication:
+	// OR of the per-run flag and the operator's intent.publish_intent: false
+	// (global or per repository), resolved once at run start. It can only reduce publication:
 	// the repository's trusted pr.publish_intent is enforced independently
 	// by the PR step.
 	OmitIntent bool
@@ -1198,6 +1198,20 @@ func (d *DB) VerifyTerminalRunRecordedHead(id string, status types.RunStatus, re
 	result, err := d.sql.Exec(`UPDATE runs SET push_active = 0, terminal_head_verified_at = ?, updated_at = ? WHERE id = ? AND status = ? AND head_sha = ? AND review_approved_head_sha = ? AND terminal_head_verified_at IS NULL AND custody_returned_at IS NULL`, ts, ts, id, status, recordedHead, reviewedHead)
 	if err != nil {
 		return false, fmt.Errorf("verify terminal run recorded head: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	return updated == 1, err
+}
+
+// VerifyTerminalRunUnmovedSubmittedHead stamps a terminal run's recorded head
+// as its verified head when the run never moved off the submitted head and never
+// recorded review authority, so it holds no pipeline commit. It is a
+// compare-and-swap on everything the caller's proof read.
+func (d *DB) VerifyTerminalRunUnmovedSubmittedHead(id string, status types.RunStatus, recordedHead string) (bool, error) {
+	ts := now()
+	result, err := d.sql.Exec(`UPDATE runs SET push_active = 0, terminal_head_verified_at = ?, updated_at = ? WHERE id = ? AND status = ? AND head_sha = ? AND submitted_head_sha = ? AND review_approved_head_sha IS NULL AND terminal_head_verified_at IS NULL AND custody_returned_at IS NULL`, ts, ts, id, status, recordedHead, recordedHead)
+	if err != nil {
+		return false, fmt.Errorf("verify terminal run unmoved submitted head: %w", err)
 	}
 	updated, err := result.RowsAffected()
 	return updated == 1, err

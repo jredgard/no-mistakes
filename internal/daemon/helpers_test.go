@@ -542,7 +542,11 @@ func waitForRunTerminalState(t *testing.T, d *db.DB, runID string) *db.Run {
 	t.Helper()
 
 	timeout := 5 * time.Second
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "darwin":
+		// Git-backed validation can exceed 5s on the hosted macOS race runner.
+		timeout = 15 * time.Second
+	case "windows":
 		// Git-backed daemon runs routinely take about 10x longer on Windows,
 		// especially while the git-heavy CI shard runs several packages at once.
 		// Keep the assertion bounded without treating normal process-spawn load as

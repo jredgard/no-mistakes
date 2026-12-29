@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
@@ -322,6 +323,7 @@ func runWithOptionsLocked(p *paths.Paths, d *db.DB, globalCfg *config.GlobalConf
 	logStartupPhase("ipc_health", healthStarted)
 	slog.Info("daemon ready", "socket", socketPath, "pid", os.Getpid(), "startup_ms", time.Since(startupStarted).Milliseconds())
 	go mgr.replayHeldPushes(ctx)
+	go mgr.expireAwaitingAgentRuns(ctx)
 
 	if err := <-serveErrCh; err != nil {
 		return fmt.Errorf("serve: %w", err)
@@ -544,6 +546,21 @@ func preserveRunHead(d *db.DB, workDir string, run *db.Run) (string, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	head, ok := anchorRunHead(ctx, workDir, run)
+	if !ok {
+		return "", false
+	}
+	if err := d.RecordRunTerminalHeadEvidence(run.ID, head); err != nil {
+		slog.Warn("failed to record managed worktree head before terminalization", "run", run.ID, "head", head, "error", err)
+		return "", false
+	}
+	return head, true
+}
+
+// anchorRunHead verifies that the worktree's HEAD is the run's recorded head
+// or a descendant of it, and keeps an unpublished one reachable at the run's
+// recovery ref, so removing the worktree afterwards loses no commit.
+func anchorRunHead(ctx context.Context, workDir string, run *db.Run) (string, bool) {
 	head, err := git.HeadSHA(ctx, workDir)
 	if err != nil {
 		slog.Warn("failed to read managed worktree head before terminalization", "run", run.ID, "error", err)
@@ -565,10 +582,6 @@ func preserveRunHead(d *db.DB, workDir string, run *db.Run) (string, bool) {
 			slog.Warn("failed to anchor managed worktree head before terminalization", "run", run.ID, "head", head, "error", err)
 			return "", false
 		}
-	}
-	if err := d.RecordRunTerminalHeadEvidence(run.ID, head); err != nil {
-		slog.Warn("failed to record managed worktree head before terminalization", "run", run.ID, "head", head, "error", err)
-		return "", false
 	}
 	return head, true
 }
@@ -867,10 +880,11 @@ func cleanupOrphanWorktrees(d *db.DB, p *paths.Paths, leftover []db.RunWorktree)
 // orphanWorktree is one run worktree directory startup cleanup has decided it
 // may remove, resolved before anything is swept or removed.
 type orphanWorktree struct {
-	gateDir string
-	dir     string
-	repoID  string
-	runID   string
+	gateDir   string
+	dir       string
+	repoID    string
+	runID     string
+	emptyOnly bool
 }
 
 // defaultTreeOrphanWorktrees walks <NM_HOME>/worktrees, which no-mistakes owns
@@ -901,7 +915,7 @@ func defaultTreeOrphanWorktrees(d *db.DB, p *paths.Paths) (removable []orphanWor
 				repoID:  repoEntry.Name(),
 				runID:   runEntry.Name(),
 			}
-			if removableOrphanWorktree(d, wt) {
+			if removableOrphanWorktree(d, &wt) {
 				removable = append(removable, wt)
 			}
 		}
@@ -929,7 +943,7 @@ func recordedOrphanWorktrees(d *db.DB, p *paths.Paths, leftover []db.RunWorktree
 			continue
 		}
 		candidate := orphanWorktree{gateDir: p.RepoDir(wt.RepoID), dir: wt.Dir, repoID: wt.RepoID, runID: wt.RunID}
-		if removableOrphanWorktree(d, candidate) {
+		if removableOrphanWorktree(d, &candidate) {
 			removable = append(removable, candidate)
 		}
 	}
@@ -940,7 +954,7 @@ func recordedOrphanWorktrees(d *db.DB, p *paths.Paths, leftover []db.RunWorktree
 // This removal decision does not exempt retained terminal runs from evidence
 // expiry (a separate, unrelated budget); the startup process sweep now applies
 // the same worktree retention policy through retainedDefaultTreeRunIDs.
-func removableOrphanWorktree(d *db.DB, wt orphanWorktree) bool {
+func removableOrphanWorktree(d *db.DB, wt *orphanWorktree) bool {
 	if skip, reason := skipWorktreeCleanup(context.Background(), d, wt.runID, wt.dir); skip {
 		slog.Info("skipping worktree cleanup", "path", wt.dir, "reason", reason)
 		return false
@@ -955,6 +969,12 @@ func removableOrphanWorktree(d *db.DB, wt orphanWorktree) bool {
 		return false
 	}
 	if reason := preserveHeadBeforeWorktreeCleanup(context.Background(), run, wt.dir); reason != "" {
+		// An earlier removal can empty the checkout but fail to unlink its
+		// directory. Retry only the unlink so a replacement checkout is safe.
+		if entries, err := os.ReadDir(wt.dir); err == nil && len(entries) == 0 {
+			wt.emptyOnly = true
+			return true
+		}
 		slog.Info("skipping worktree cleanup", "path", wt.dir, "reason", reason)
 		return false
 	}
@@ -990,18 +1010,37 @@ func preserveHeadBeforeWorktreeCleanup(ctx context.Context, run *db.Run, wtDir s
 	return ""
 }
 
+// reportedUnremovableWorktrees holds every directory removeOrphanWorktree has
+// already warned about. The reap after each finished run retries such a
+// directory for as long as retention selects it, so an unconditional warning
+// grows the log without end.
+var reportedUnremovableWorktrees sync.Map
+
 // removeOrphanWorktree removes one run worktree directory its caller has
 // already decided on and swept (see cleanupOrphanWorktrees). It reports
 // whether the directory was actually removed, since git worktree remove and
-// its os.RemoveAll fallback can both fail and merely log a warning.
+// its worktrees.RemoveAll fallback can both fail and merely log the failure.
 func removeOrphanWorktree(ctx context.Context, wt orphanWorktree) bool {
 	gateDir, wtPath := wt.gateDir, wt.dir
-	if err := git.WorktreeRemove(ctx, gateDir, wtPath); err != nil {
-		slog.Warn("git worktree remove failed, falling back to os.RemoveAll", "path", wtPath, "error", err)
-		if err := os.RemoveAll(wtPath); err != nil {
-			slog.Warn("failed to remove orphaned worktree", "path", wtPath, "error", err)
-			return false
+	var gitErr, removeErr error
+	if wt.emptyOnly {
+		removeErr = syscall.Rmdir(wtPath)
+	} else {
+		gitErr = git.WorktreeRemove(ctx, gateDir, wtPath)
+		if gitErr != nil {
+			removeErr = worktrees.RemoveAll(wtPath)
 		}
+	}
+	if removeErr != nil && !os.IsNotExist(removeErr) {
+		level := slog.LevelWarn
+		if _, reported := reportedUnremovableWorktrees.LoadOrStore(wtPath, true); reported {
+			level = slog.LevelDebug
+		}
+		slog.Log(ctx, level, "failed to remove orphaned worktree", "path", wtPath, "git_error", gitErr, "error", removeErr)
+		return false
+	}
+	if gitErr != nil {
+		slog.Warn("git worktree remove failed, removed orphaned worktree directly", "path", wtPath, "error", gitErr)
 	} else {
 		slog.Info("removed orphaned worktree", "path", wtPath)
 	}
@@ -1608,7 +1647,7 @@ func registerHandlers(srv *ipc.Server, mgr *RunManager, d *db.DB, shutdown func(
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("invalid params: %w", err)
 		}
-		dispositions, err := mgr.HandleRespondWithOverrides(p.RunID, p.Step, p.Action, p.FindingIDs, p.IgnoreFindingIDs, respondInstructions(p), p.AddedFindings, p.ApprovalReason, pipeline.ResponseOptions{Origin: p.Origin, Coverage: p.Coverage})
+		dispositions, err := mgr.HandleRespondWithOverrides(p.RunID, p.Step, p.Action, p.FindingIDs, p.IgnoreFindingIDs, respondInstructions(p), p.AddedFindings, p.ApprovalReason, pipeline.ResponseOptions{Origin: p.Origin, Coverage: p.Coverage, Unattended: p.Unattended})
 		if err != nil {
 			// A refused fix response is the caller's input to fix, not a
 			// transport failure: the gate is still parked. Report it as a
@@ -1620,7 +1659,7 @@ func registerHandlers(srv *ipc.Server, mgr *RunManager, d *db.DB, shutdown func(
 			}
 			return nil, err
 		}
-		return &ipc.RespondResult{OK: true, Fixed: dispositions.Fixed, Ignored: dispositions.Ignored, Kept: dispositions.Kept}, nil
+		return &ipc.RespondResult{OK: true, Fixed: dispositions.Fixed, Ignored: dispositions.Ignored, Kept: dispositions.Kept, NothingDispatched: dispositions.NothingDispatched}, nil
 	})
 
 	srv.Handle(ipc.MethodAnswerReview, func(ctx context.Context, params json.RawMessage) (interface{}, error) {
@@ -1842,6 +1881,7 @@ func stepToInfo(d *db.DB, s *db.StepResult) ipc.StepResultInfo {
 	if rounds, err := d.StepRoundStats(described.ID); err == nil {
 		info.RoundCount = rounds.TotalRounds
 		info.FixRoundCount = rounds.FixRounds
+		info.AutoFixRoundCount = rounds.AutoFixRounds
 		info.PendingFixSource = rounds.PendingFixSource
 	}
 	if s.StepName == types.StepReview && (s.Status == types.StepStatusAwaitingApproval || s.Status == types.StepStatusFixReview) {

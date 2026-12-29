@@ -99,6 +99,8 @@ no-mistakes init --fork-url git@github.com:your-user/repo.git
 The [Push](/no-mistakes/reference/pipeline-steps/#push) and [PR](/no-mistakes/reference/pipeline-steps/#pr) references own fork routing, including CI repairs under [`ci.revalidate_repairs`](/no-mistakes/reference/repo-config/#cirevalidate_repairs). For a different integration project, see [`--base-remote`](/no-mistakes/reference/cli/#other-run-options).
 Re-running `no-mistakes init` later preserves the stored fork URL unless you pass a new `--fork-url`.
 
+If the parent repository does not use no-mistakes, `init` also prints an optional [guest PR profile](/no-mistakes/reference/global-config/#guest-pull-requests) that keeps the Intent section and pipeline report out of the pull requests you open there. Add it before your first run, and pass [`--closes`](/no-mistakes/reference/cli/#closing-issues) for each issue the PR resolves.
+
 Fork routing currently requires both `origin` and `--fork-url` to be GitHub remotes with owner/repo paths.
 GitLab, Forgejo, Bitbucket, Azure DevOps, Gitea, Cursor Origin, and provider plugins do not implement fork MR/PR routing yet; if a legacy or manually edited repo record has `fork_url` set for those providers, PR creation skips instead of opening an unsafe self PR.
 
@@ -257,7 +259,7 @@ Gitea Actions shipped in Gitea 1.19 (2023); older instances have no Actions API 
 
 ### Self-hosted Gitea
 
-Nearly every real Gitea instance is self-hosted at an arbitrary hostname with no `gitea` marker in it at all, so detection cannot use a substring match the way `gitlab.com`/`github.com` do. Instead, `no-mistakes` consults `tea`'s own config and treats the upstream as Gitea if its host matches a tea 0.x login's `url` or `ssh_host` in `config.yml` (under `$XDG_CONFIG_HOME/tea` or `~/.config/tea`), or a tea 1.0 instance's URL or `ssh_host` in `hosts.yml` (under `$TEA_CONFIG_DIR`, else the same directory).
+Nearly every real Gitea instance is self-hosted at an arbitrary hostname with no `gitea` marker in it at all, so detection cannot use a substring match the way `gitlab.com`/`github.com` do. Instead, `no-mistakes` consults `tea`'s own config and treats the upstream as Gitea if its host matches a tea 0.x login's `url` or `ssh_host` in `config.yml`, or a tea 1.0 instance's URL or `ssh_host` in `hosts.yml`. For where both files are looked up, including on macOS, see [`XDG_CONFIG_HOME`](/no-mistakes/reference/environment/#xdg_config_home) and [`TEA_CONFIG_DIR`](/no-mistakes/reference/environment/#tea_config_dir).
 
 Logging in as shown above is enough to make detection succeed; if `tea` has no login for the host, detection fails closed and the upstream is treated as unsupported. Two tea 1.0 instances on one hostname (different ports or base paths) are ambiguous and also fail closed.
 

@@ -78,6 +78,10 @@ type RunManager struct {
 	wg                sync.WaitGroup // tracks background run goroutines
 	shuttingDown      atomic.Bool    // prevents new runs during shutdown
 	restart           restartState   // restart scheduled for an update; see restart_when_idle.go
+	// awaitingAgentKept records, per run, the park a worktree.awaiting_agent_ttl
+	// expiry already reported as kept, so the warning is logged once per park.
+	// Touched only by the expiry loop; see awaiting_agent_ttl.go.
+	awaitingAgentKept map[string]int64
 
 	afterRetryProof func() // test seam: runs between HandleRetry's proof and the launch
 	db              *db.DB
@@ -347,7 +351,7 @@ func (m *RunManager) loadRecoveredConfig(ctx context.Context, run *db.Run, repo 
 		return nil, err
 	}
 	cfg.TrustedConfigSHA = trustedSHA
-	if globalCfg.Eval.CaptureProvenance {
+	if globalCfg.Eval.CaptureProvenance || globalCfg.RerunResume {
 		if err := cfg.EnableEvalProvenance(globalCfg, effectiveRepoCfg); err != nil {
 			return nil, err
 		}
@@ -566,6 +570,7 @@ func (m *RunManager) resumeRecoveredRun(plan recoveredRunPlan) {
 		}()
 	})
 	executor.SetForgeContext(plan.forge)
+	executor.SetValidationResolver(steps.ResolveValidationStamp)
 	executor.SetCommitIdentity(identity)
 	done := make(chan struct{})
 	spawn := func() {
@@ -1175,8 +1180,8 @@ func (m *RunManager) startFreshLaunch(ctx context.Context, repo *db.Repo, branch
 			if !launchPRBaseBranchMatches(existing, storedPRBaseBranch) {
 				return "", conflictingLaunchPRBaseBranch(launchNonce)
 			}
-			// The stored value folds the operator's global intent.publish_intent
-			// default in, so only a claim REQUESTING omission against a run
+			// The stored value folds the operator's intent.publish_intent
+			// defaults in, so only a claim REQUESTING omission against a run
 			// without it is a genuine conflict; the reverse can be the fold.
 			if omitIntent && !existing.OmitIntent {
 				return "", conflictingLaunchOmitIntent(launchNonce)
@@ -1475,7 +1480,7 @@ func (m *RunManager) handleRerun(ctx context.Context, repoID, branch, previousRu
 	}
 	// Publication omission is tighten-only on rerun as everywhere else: the
 	// selected run's decision is inherited and this rerun can only add to it.
-	// The locked start then folds in the operator's live global default, which
+	// The locked start then folds in the operator's live defaults, which
 	// likewise can only add omission, never remove it.
 	// Closing references are structured run metadata and survive reruns: an
 	// explicit request is added to, never replaces, what the selected run carried.
@@ -1494,7 +1499,7 @@ func (m *RunManager) handleRerun(ctx context.Context, repoID, branch, previousRu
 	if err != nil {
 		return "", err
 	}
-	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, "rerun", skipSteps, intent, intentSource, storedPRBaseBranch, selectedRun.OmitIntent || omitIntent, prURL, planID, closingIssues, inheritRunPRText(selectedRun, prText), homes, profiles...)
+	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, rerunTrigger, skipSteps, intent, intentSource, storedPRBaseBranch, selectedRun.OmitIntent || omitIntent, prURL, planID, closingIssues, inheritRunPRText(selectedRun, prText), homes, profiles...)
 }
 
 // inheritRunPRText keeps the selected run's supplied PR text, field by field,
@@ -1533,6 +1538,9 @@ func inheritablePRURL(run *db.Run) string {
 	}
 	return strings.TrimSpace(*run.PRURL)
 }
+
+// rerunTrigger is the trigger of a run handleRerun starts.
+const rerunTrigger = "rerun"
 
 func resolveRerunHead(ctx context.Context, gateDir, branch string, latest *db.Run) (string, error) {
 	gateHead, err := git.Run(ctx, gateDir, "rev-parse", "refs/heads/"+branch+"^{commit}")
@@ -1697,16 +1705,23 @@ func (m *RunManager) effectiveIntentCheckBeforeRun(ctx context.Context, repo *db
 // get, from the gate and a privately fetched trusted default branch, before
 // any run is created or superseded. purpose names the caller in errors.
 func (m *RunManager) effectiveConfigBeforeRun(ctx context.Context, repo *db.Repo, headSHA string, globalCfg *config.GlobalConfig, purpose string) (*config.Config, *config.RepoConfig, error) {
+	cfg, effective, _, err := m.effectiveConfigAndTrustedSHABeforeRun(ctx, repo, headSHA, globalCfg, purpose)
+	return cfg, effective, err
+}
+
+// effectiveConfigAndTrustedSHABeforeRun is effectiveConfigBeforeRun that also
+// returns the freshly fetched trusted default-branch commit it read.
+func (m *RunManager) effectiveConfigAndTrustedSHABeforeRun(ctx context.Context, repo *db.Repo, headSHA string, globalCfg *config.GlobalConfig, purpose string) (*config.Config, *config.RepoConfig, string, error) {
 	gateDir := m.paths.RepoDir(repo.ID)
 	trustedSHA, err := fetchTrustedDefaultBranchSHA(ctx, gateDir, repo, purpose)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	effective, err := effectiveRepoConfigAt(ctx, gateDir, repo, trustedSHA, headSHA, purpose)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return config.MergeForRemote(globalCfg, effective, repo.UpstreamURL), effective, nil
+	return config.MergeForRemote(globalCfg, effective, repo.UpstreamURL), effective, trustedSHA, nil
 }
 
 // effectiveRepoConfigAt resolves the repository configuration a run at headSHA
@@ -1979,6 +1994,18 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 	}
 	// Cancel any active run for this repo+branch.
 	m.cancelActiveRuns(repo.ID, branch)
+	// Under the opt-in rerun_resume, a rerun continues the run it follows -
+	// including the one it just superseded - when the same-SHA fence holds,
+	// and validates from the start otherwise.
+	if retry == nil && trigger == rerunTrigger && globalCfgErr == nil && globalCfg.RerunResume {
+		launch, err := m.proveResume(ctx, repo, branch, resumeRequest{intent: storedIntent, planID: planID, skipSteps: skipSteps})
+		if err != nil {
+			slog.Info("rerun validates from the start", "repo_id", repo.ID, "branch", branch, "reason", err)
+		} else {
+			retry = launch
+			slog.Info("rerun resumes", "repo_id", repo.ID, "branch", branch, "source_run_id", launch.source.ID, "step", launch.checkpoint.Failed().StepName)
+		}
+	}
 
 	var runIntent *db.RunIntent
 	if strings.TrimSpace(storedIntent) != "" {
@@ -1994,10 +2021,11 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 		return "", err
 	}
 	// The caller-side omit decision is the OR of the explicit per-run request
-	// and the operator's global tighten-only default. It is stamped here, at
-	// creation, and can only reduce publication: the repository's trusted
-	// pr.publish_intent is enforced independently by the PR step.
-	storedOmitIntent := omitIntent || (globalCfg != nil && !globalCfg.Intent.PublishesIntentByDefault())
+	// and the operator's tighten-only defaults, global or for this repository
+	// (repository_overrides). It is stamped here, at creation, and can only
+	// reduce publication: the repository's trusted pr.publish_intent is enforced
+	// independently by the PR step.
+	storedOmitIntent := omitIntent || !globalCfg.PublishesIntentFor(repo.UpstreamURL)
 
 	run, err := m.db.InsertRunWithDestinationAndCallerRestrictions(repo.ID, branch, headSHA, baseSHA, runIntent, launchNonce, validationGeneration, intentDigest, storedPRBaseBranch, storedOmitIntent, plan, prText, homes, destination, restrictions, pin, reviewer)
 	if err != nil {
@@ -2210,18 +2238,6 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 		trackStartFailure("review_path_instructions_budget")
 		return "", err
 	}
-	if retry != nil {
-		if err := retry.proveAtLaunch(ctx, m, globalCfg, cfg, effectiveRepoCfg, run.ID); err != nil {
-			m.discardRefusedRetryRun(run.ID, cfg, retry)
-			trackStartFailure("retry_proof")
-			return "", err
-		}
-		if err := retry.record(m.db, run); err != nil {
-			m.discardRefusedRetryRun(run.ID, cfg, retry)
-			trackStartFailure("record_retry")
-			return "", err
-		}
-	}
 	if run.PiProfile != nil {
 		if run.ReviewerProfile != nil {
 			cfg.ReviewAgents = maps.Clone(cfg.ReviewAgents)
@@ -2247,7 +2263,7 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 		return "", err
 	}
 	cfg.TrustedConfigSHA = trustedSHA
-	if globalCfg.Eval.CaptureProvenance {
+	if globalCfg.Eval.CaptureProvenance || globalCfg.RerunResume {
 		if err := cfg.EnableEvalProvenance(globalCfg, effectiveRepoCfg); err != nil {
 			m.db.UpdateRunError(run.ID, err.Error())
 			trackStartFailure("eval_provenance")
@@ -2264,6 +2280,32 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 		return "", fmt.Errorf("resolve forge profile: %w", err)
 	}
 
+	if retry != nil {
+		if err := retry.proveAtLaunch(ctx, m, globalCfg, cfg, effectiveRepoCfg, trustedSHA, wtDir, repo, run); err != nil {
+			if !retry.checkpoint.Resume {
+				m.discardRefusedRetryRun(run.ID, cfg, retry)
+				trackStartFailure("retry_proof")
+				return "", err
+			}
+			slog.Info("resume refused; validating from the start", "run_id", run.ID, "error", err)
+			dir := filepath.Join(filepath.Dir(run.EvidencePath()), run.ID)
+			if err := m.db.ClearRunResume(run.ID, dir); err != nil {
+				return "", err
+			}
+			run.EvidenceDir, run.ReviewApprovedHeadSHA = &dir, nil
+			if err := os.RemoveAll(reviewqa.Dir(dir)); err != nil {
+				return "", err
+			}
+			retry = nil
+		}
+	}
+	if retry != nil {
+		if err := retry.record(m.db, run); err != nil {
+			m.discardRefusedRetryRun(run.ID, cfg, retry)
+			trackStartFailure("record_retry")
+			return "", err
+		}
+	}
 	// Create agent. In demo mode, newPipelineAgent returns a no-op agent, and it
 	// wires review-role routing plus the trusted-opt-out gate-neutralization
 	// fail-closed check. The quota-aware record is fresh-read here (a nil
@@ -2320,7 +2362,10 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 	executor.SetForgeContext(forgeCtx)
 	executor.SetCommitIdentity(identity)
 	executor.SetSkippedSteps(skipSteps)
-	if retry != nil {
+	executor.SetValidationResolver(steps.ResolveValidationStamp)
+	if retry != nil && retry.checkpoint.Resume {
+		executor.SetResumeSource(retry.source.ID)
+	} else if retry != nil {
 		executor.SetRetrySource(retry.source.ID)
 	}
 	executor.SetOnPRMerged(func(_ context.Context, runID string) {
@@ -2850,21 +2895,27 @@ func (m *RunManager) Shutdown() {
 // A queued run is removed and recorded cancelled without starting or resuming
 // its executor.
 func (m *RunManager) HandleCancel(runID string) error {
+	return m.cancelRun(runID, types.RunCancelReasonAbortedByUser)
+}
+
+// cancelRun is HandleCancel with the recorded cause as a parameter, so the
+// awaiting-agent timeout cancels exactly as an explicit cancel would.
+func (m *RunManager) cancelRun(runID, cause string) error {
 	m.mu.Lock()
 	if qe, ok := m.extractQueuedLocked(runID); ok {
 		m.mu.Unlock()
-		m.cancelQueuedRun(qe, types.RunCancelReasonAbortedByUser)
+		m.cancelQueuedRun(qe, cause)
 		return nil
 	}
 	cancel, ok := m.cancels[runID]
-	m.resolveHandoffRequestLocked(runID, fmt.Errorf(types.RunCancelReasonAbortedByUser))
+	m.resolveHandoffRequestLocked(runID, errors.New(cause))
 	m.mu.Unlock()
 
 	if !ok {
 		return fmt.Errorf("no active run %s", runID)
 	}
 
-	cancel(fmt.Errorf(types.RunCancelReasonAbortedByUser))
+	cancel(errors.New(cause))
 	return nil
 }
 
